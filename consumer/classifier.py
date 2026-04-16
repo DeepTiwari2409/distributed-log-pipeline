@@ -1,4 +1,6 @@
+import hashlib
 from dataclasses import dataclass
+
 from shared.schemas import RawLogEvent
 
 
@@ -24,7 +26,7 @@ ANOMALY_KEYWORDS = {
 
 def build_fingerprint(event: RawLogEvent, anomaly_type: str | None) -> str:
     base = f"{event.source_service}|{event.host_id}|{anomaly_type or 'normal'}|{event.message.lower()}"
-    return str(abs(hash(base)))
+    return hashlib.sha256(base.encode("utf-8")).hexdigest()
 
 
 def classify_event(event: RawLogEvent) -> ClassificationResult:
@@ -55,7 +57,11 @@ def classify_event(event: RawLogEvent) -> ClassificationResult:
         )
 
     severity = "medium"
-    if event.log_level == "CRITICAL" or matched_type in {"data_corruption", "unauthorized_access", "capacity_issue"}:
+    if event.log_level == "CRITICAL" or matched_type in {
+        "data_corruption",
+        "unauthorized_access",
+        "capacity_issue",
+    }:
         severity = "high"
 
     if event.log_level == "ERROR" and severity != "high":

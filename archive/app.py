@@ -1,3 +1,5 @@
+import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 from pydantic import ValidationError
@@ -23,6 +25,7 @@ consumer = build_kafka_consumer(
 batcher = ArchiveBatcher()
 s3_client = build_s3_client()
 retry_queue = deque()
+retry_lock = threading.Lock()
 
 
 def generate_object_key() -> str:
@@ -86,7 +89,9 @@ def attempt_upload(task: ArchiveUploadTask) -> bool:
             attempt=task.attempt + 1,
             next_retry_at=next_retry_time(task.attempt + 1),
         )
-        retry_queue.append(retry_task)
+
+        with retry_lock:
+            retry_queue.append(retry_task)
 
         logger.exception(
             "Archive batch upload failed, scheduled retry object_key=%s record_count=%s current_attempt=%s next_attempt=%s error=%s",
@@ -100,25 +105,40 @@ def attempt_upload(task: ArchiveUploadTask) -> bool:
 
 
 def process_retry_queue() -> None:
-    if not retry_queue:
-        return
+    with retry_lock:
+        if not retry_queue:
+            return
 
-    now = datetime.now(timezone.utc)
-    queue_size = len(retry_queue)
+        now = datetime.now(timezone.utc)
+        queue_size = len(retry_queue)
 
-    for _ in range(queue_size):
-        task = retry_queue.popleft()
-        if task.next_retry_at > now:
-            retry_queue.append(task)
-            continue
+        for _ in range(queue_size):
+            task = retry_queue.popleft()
+            if task.next_retry_at > now:
+                retry_queue.append(task)
+                continue
 
-        logger.info(
-            "Retrying archive upload object_key=%s record_count=%s attempt=%s",
-            task.object_key,
-            task.record_count,
-            task.attempt,
-        )
-        attempt_upload(task)
+            logger.info(
+                "Retrying archive upload object_key=%s record_count=%s attempt=%s",
+                task.object_key,
+                task.record_count,
+                task.attempt,
+            )
+
+            # do upload outside the queue mutation logic
+            success = attempt_upload(task)
+            if not success and task.attempt >= Config.ARCHIVE_MAX_RETRIES:
+                continue
+
+
+def retry_worker() -> None:
+    logger.info("Archive retry worker started")
+    while True:
+        try:
+            process_retry_queue()
+        except Exception as exc:
+            logger.exception("Retry worker error: %s", exc)
+        time.sleep(1)
 
 
 def flush_if_needed(force: bool = False) -> None:
@@ -137,17 +157,16 @@ def flush_if_needed(force: bool = False) -> None:
         next_retry_at=datetime.now(timezone.utc),
     )
 
-    success = attempt_upload(task)
-
-    if success:
-        batcher.clear()
-    else:
-        batcher.clear()
+    attempt_upload(task)
+    batcher.clear()
 
 
 def main() -> None:
     logger.info("Initializing database")
     init_db()
+
+    retry_thread = threading.Thread(target=retry_worker, daemon=True)
+    retry_thread.start()
 
     logger.info(
         "Archive service started topic=%s batch_size=%s flush_interval=%s max_retries=%s",
@@ -159,8 +178,6 @@ def main() -> None:
 
     for message in consumer:
         try:
-            process_retry_queue()
-
             logger.info(
                 "Received archive signal topic=%s partition=%s offset=%s key=%s",
                 message.topic,
@@ -189,3 +206,7 @@ def main() -> None:
                 message.offset,
                 exc,
             )
+
+
+if __name__ == "__main__":
+    main()
